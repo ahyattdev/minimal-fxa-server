@@ -100,6 +100,8 @@ func (h *Handler) handleOpenIDConfiguration(w http.ResponseWriter, r *http.Reque
 		"token_endpoint":                        h.baseURL + "/oauth/v1/token",
 		"userinfo_endpoint":                     h.baseURL + "/profile/v1/profile",
 		"jwks_uri":                              h.baseURL + "/oauth/v1/jwks",
+		"introspection_endpoint":                h.baseURL + "/oauth/v1/introspect",
+		"revocation_endpoint":                   h.baseURL + "/oauth/v1/destroy",
 		"verify_endpoint":                       h.baseURL + "/oauth/v1/verify",
 		"claims_supported":                      []string{"aud", "exp", "iat", "iss", "sub"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
