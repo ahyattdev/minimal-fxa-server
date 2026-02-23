@@ -62,8 +62,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Health check endpoint
 	mux.HandleFunc("GET /healthz", handleHealthCheck)
 
+	mux.HandleFunc("GET /.well-known/openid-configuration", h.handleOpenIDConfiguration)
 	mux.HandleFunc("GET /{$}", h.handleAuthorizePage)
+	mux.HandleFunc("GET /authorization", h.handleAuthorizePage)
 	mux.HandleFunc("POST /{$}", h.handleLogin)
+	mux.HandleFunc("POST /authorization", h.handleLogin)
 	mux.HandleFunc("GET /oidc/callback", h.handleOIDCCallback)
 	mux.HandleFunc("POST /oauth/v1/token", h.handleToken)
 	mux.HandleFunc("POST /oauth/v1/verify", h.handleVerify)
@@ -88,6 +91,25 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 // handleHealthCheck returns 200 OK for load balancer health checks
 func handleHealthCheck(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) handleOpenIDConfiguration(w http.ResponseWriter, r *http.Request) {
+	config := map[string]any{
+		"issuer":                                h.baseURL,
+		"authorization_endpoint":                h.baseURL + "/authorization",
+		"token_endpoint":                        h.baseURL + "/oauth/v1/token",
+		"userinfo_endpoint":                     h.baseURL + "/profile/v1/profile",
+		"jwks_uri":                              h.baseURL + "/oauth/v1/jwks",
+		"verify_endpoint":                       h.baseURL + "/oauth/v1/verify",
+		"claims_supported":                      []string{"aud", "exp", "iat", "iss", "sub"},
+		"id_token_signing_alg_values_supported": []string{"RS256"},
+		"response_types_supported":              []string{"code", "token"},
+		"scopes_supported":                      []string{"openid", "profile", "email"},
+		"subject_types_supported":               []string{"public"},
+		"token_endpoint_auth_methods_supported": []string{"client_secret_post"},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(config)
 }
 
 func (h *Handler) handleAuthorizePage(w http.ResponseWriter, r *http.Request) {
