@@ -179,8 +179,15 @@ func main() {
 		http.NotFound(w, r)
 	})
 
+	loggedMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			slog.Info("Request", "method", r.Method, "path", r.URL.Path)
+		}
+		mux.ServeHTTP(w, r)
+	})
+
 	slog.Info("Starting server", "port", port, "auth_method", authMethod)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	if err := http.ListenAndServe(":"+port, loggedMux); err != nil {
 		slog.Error("Server failed", "error", err)
 		os.Exit(1)
 	}

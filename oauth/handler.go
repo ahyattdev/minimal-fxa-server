@@ -83,6 +83,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/v1/account/keys", h.handleAccountKeys)
 	mux.HandleFunc("POST /auth/v1/session/destroy", h.handleSessionDestroy)
 	mux.HandleFunc("POST /auth/v1/oauth/destroy", h.handleOAuthDestroy)
+	mux.HandleFunc("POST /oauth/v1/destroy", h.handleOAuthDestroy)
 
 	// Profile server endpoints
 	mux.HandleFunc("GET /profile/v1/profile", h.handleProfile)
@@ -101,7 +102,7 @@ func (h *Handler) handleOpenIDConfiguration(w http.ResponseWriter, r *http.Reque
 		"userinfo_endpoint":                     h.baseURL + "/profile/v1/profile",
 		"jwks_uri":                              h.baseURL + "/oauth/v1/jwks",
 		"introspection_endpoint":                h.baseURL + "/oauth/v1/introspect",
-		"revocation_endpoint":                   h.baseURL + "/oauth/v1/destroy",
+		"revocation_endpoint":                   h.baseURL + "/auth/v1/oauth/destroy",
 		"verify_endpoint":                       h.baseURL + "/oauth/v1/verify",
 		"claims_supported":                      []string{"aud", "exp", "iat", "iss", "sub"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
@@ -585,7 +586,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	slog.Info("Token issued (JWT)", "client_id", oauthToken.ClientID, "keysChangedAt", keysChangedAt)
+	slog.Info("Token issued", "client_id", oauthToken.ClientID)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
@@ -766,31 +767,39 @@ func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err
 		return h.getUserFromHawkAuth(r)
 	}
 
-	// Try Bearer token authentication (JWT only)
+	// Try Bearer token authentication
 	if strings.HasPrefix(authHeader, "Bearer ") {
-		accessToken := strings.TrimPrefix(authHeader, "Bearer ")
+		token := strings.TrimPrefix(authHeader, "Bearer ")
 
-		claims, err := h.verifyAccessToken(accessToken)
-		if err != nil {
-			return "", "", fmt.Errorf("invalid token: %w", err)
+		// Try JWT access token first
+		if claims, err := h.verifyAccessToken(token); err == nil {
+			userID, _ = claims["sub"].(string)
+			return h.resolveUserEmail(userID)
 		}
 
-		userID, _ = claims["sub"].(string)
+		// The FxA protocol uses refresh tokens as Bearer tokens for device API calls.
+		// Look up the token as a refresh token in the database.
+		var oauthToken database.OAuthToken
+		if err := h.db.Where("refresh_token = ? AND expires_at > ?", token, time.Now()).First(&oauthToken).Error; err == nil {
+			return h.resolveUserEmail(oauthToken.UserID)
+		}
 
-		// Get email from User table
-		var user database.User
-		if dbErr := h.db.Where("id = ?", userID).First(&user).Error; dbErr == nil && user.Email != "" {
-			return userID, user.Email, nil
-		}
-		// Fallback: check LocalUser table
-		var localUser database.LocalUser
-		if dbErr := h.db.Where("id = ?", userID).First(&localUser).Error; dbErr == nil {
-			return userID, localUser.Email, nil
-		}
-		return userID, userID + "@user", nil
+		return "", "", fmt.Errorf("invalid bearer token")
 	}
 
 	return "", "", fmt.Errorf("missing or invalid Authorization header")
+}
+
+func (h *Handler) resolveUserEmail(userID string) (string, string, error) {
+	var user database.User
+	if err := h.db.Where("id = ?", userID).First(&user).Error; err == nil && user.Email != "" {
+		return userID, user.Email, nil
+	}
+	var localUser database.LocalUser
+	if err := h.db.Where("id = ?", userID).First(&localUser).Error; err == nil {
+		return userID, localUser.Email, nil
+	}
+	return userID, userID + "@user", nil
 }
 
 // getUserFromHawkAuth verifies Hawk authentication and returns the user
@@ -1099,7 +1108,7 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	slog.Info("Token issued (JWT)", "client_id", oauthToken.ClientID, "keysChangedAt", keysChangedAt)
+	slog.Info("Token issued", "client_id", oauthToken.ClientID)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
 }
@@ -1121,11 +1130,12 @@ func (h *Handler) handleDevice(w http.ResponseWriter, r *http.Request) {
 
 	// Parse request body for device info
 	var req struct {
-		Name          string  `json:"name"`
-		Type          string  `json:"type"`
-		PushCallback  *string `json:"pushCallback"`
-		PushPublicKey *string `json:"pushPublicKey"`
-		PushAuthKey   *string `json:"pushAuthKey"`
+		Name              string            `json:"name"`
+		Type              string            `json:"type"`
+		PushCallback      *string           `json:"pushCallback"`
+		PushPublicKey     *string           `json:"pushPublicKey"`
+		PushAuthKey       *string           `json:"pushAuthKey"`
+		AvailableCommands map[string]string `json:"availableCommands"`
 	}
 	// Ignore decode errors - use defaults if body is empty/invalid
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1175,14 +1185,21 @@ func (h *Handler) handleDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	availableCommands := req.AvailableCommands
+	if availableCommands == nil {
+		availableCommands = map[string]string{}
+	}
+
 	response := map[string]any{
-		"id":            deviceID,
-		"name":          device.Name,
-		"type":          device.Type,
-		"pushCallback":  device.PushCallback,
-		"pushPublicKey": device.PushPublicKey,
-		"pushAuthKey":   device.PushAuthKey,
-		"createdAt":     device.CreatedAt.UnixMilli(),
+		"id":                  deviceID,
+		"name":                device.Name,
+		"type":                device.Type,
+		"pushCallback":        device.PushCallback,
+		"pushPublicKey":       device.PushPublicKey,
+		"pushAuthKey":         device.PushAuthKey,
+		"pushEndpointExpired": false,
+		"availableCommands":   availableCommands,
+		"createdAt":           device.CreatedAt.UnixMilli(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1220,15 +1237,18 @@ func (h *Handler) handleDevices(w http.ResponseWriter, r *http.Request) {
 	result := make([]map[string]any, len(devices))
 	for i, device := range devices {
 		result[i] = map[string]any{
-			"id":              device.ID,
-			"name":            device.Name,
-			"type":            device.Type,
-			"isCurrentDevice": device.ID == currentDeviceID,
-			"pushCallback":    device.PushCallback,
-			"pushPublicKey":   device.PushPublicKey,
-			"pushAuthKey":     device.PushAuthKey,
-			"createdAt":       device.CreatedAt.UnixMilli(),
-			"lastAccessTime":  device.LastAccessAt.UnixMilli(),
+			"id":                  device.ID,
+			"name":                device.Name,
+			"type":                device.Type,
+			"isCurrentDevice":     device.ID == currentDeviceID,
+			"pushCallback":        device.PushCallback,
+			"pushPublicKey":       device.PushPublicKey,
+			"pushAuthKey":         device.PushAuthKey,
+			"pushEndpointExpired": false,
+			"availableCommands":   map[string]string{},
+			"location":            map[string]any{},
+			"createdAt":           device.CreatedAt.UnixMilli(),
+			"lastAccessTime":      device.LastAccessAt.UnixMilli(),
 		}
 	}
 
@@ -1495,7 +1515,7 @@ func (h *Handler) handleProfile(w http.ResponseWriter, r *http.Request) {
 		"uid":                     userID,
 		"email":                   email,
 		"displayName":             displayName,
-		"avatar":                  nil,
+		"avatar":                  h.baseURL + "/profile/v1/avatar/default",
 		"avatarDefault":           true,
 		"amrValues":               []string{"pwd"},
 		"twoFactorAuthentication": false,

@@ -20,4 +20,4 @@ Also note your sync server endpoint, such as `https://sync.yourdomain.example.co
 3. Set the Custom Accounts Server to `https://fxa.yourdomain.example.com`.
 4. Set the Custom Sync Server to `https://sync.yourdomain.example.com`.
 5. Omit Custom Push Server (Mozilla Push Service is used).
-6. Restart the app and sign in.
+6. Restart the app and sign in (press Use email instead).
