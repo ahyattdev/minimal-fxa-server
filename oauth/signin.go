@@ -9,7 +9,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"html/template"
+	"html"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -33,9 +34,13 @@ const (
 //go:embed signin.html
 var signinHTML string
 
+// signinConfigSlot is replaced with the configuration of a sign-in. The page is
+// not run through html/template, which rewrites scripts and so breaks their
+// hashes in the Content-Security-Policy.
+const signinConfigSlot = "{{config}}"
+
 var (
-	signinTemplate = template.Must(template.New("signin").Parse(signinHTML))
-	signinCSP      = pageCSP(signinHTML)
+	signinCSP = pageCSP(signinHTML)
 
 	errExpired         = errors.New("expired")
 	errConflict        = errors.New("conflict")
@@ -100,9 +105,7 @@ func (h *Handler) startKeyStep(w http.ResponseWriter, user *auth.User, email str
 	w.Header().Set("Content-Security-Policy", signinCSP)
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := signinTemplate.Execute(w, string(configJSON)); err != nil {
-		slog.Warn("Failed to render sign-in page", "error", err)
-	}
+	io.WriteString(w, strings.Replace(signinHTML, signinConfigSlot, html.EscapeString(string(configJSON)), 1))
 }
 
 type keysRequest struct {

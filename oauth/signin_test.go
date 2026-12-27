@@ -203,6 +203,26 @@ func TestSigninKeyStep(t *testing.T) {
 	}
 }
 
+// A browser runs nothing whose hash is not in the policy
+func TestPagesMatchTheirCSP(t *testing.T) {
+	f := newFirefox(t)
+	signin := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/oidc/callback", nil)
+	r.AddCookie(&http.Cookie{Name: "fxa_oauth_params", Value: base64URLEncode([]byte("keys_jwk=a<'\"&"))})
+	f.mux.ServeHTTP(signin, r)
+	settings := httptest.NewRecorder()
+	f.mux.ServeHTTP(settings, httptest.NewRequest("GET", "/settings", nil))
+
+	for name, w := range map[string]*httptest.ResponseRecorder{"signin": signin, "settings": settings} {
+		page, csp := w.Body.String(), w.Header().Get("Content-Security-Policy")
+		for _, tag := range []string{"script", "style"} {
+			if !strings.Contains(csp, tag+"-src "+inlineHash(page, tag)) {
+				t.Errorf("%s: served %s does not match the policy", name, tag)
+			}
+		}
+	}
+}
+
 // decryptJWE follows RFC 7518 ECDH-ES with A256GCM, as Firefox does
 func decryptJWE(t *testing.T, key *ecdh.PrivateKey, jwe string) []byte {
 	parts := strings.Split(jwe, ".")
