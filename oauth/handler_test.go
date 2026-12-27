@@ -147,7 +147,7 @@ func TestSessionAuth(t *testing.T) {
 		raw := make([]byte, 32)
 		rand.Read(raw)
 		refresh := hex.EncodeToString(raw)
-		if err := db.Create(&database.OAuthToken{AccessToken: "access-" + refresh, RefreshToken: refresh, UserID: userID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}).Error; err != nil {
+		if err := db.Create(&database.OAuthToken{AccessToken: "access-" + refresh, RefreshToken: refresh, UserID: userID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), LastUsedAt: now()}).Error; err != nil {
 			t.Fatal(err)
 		}
 		return refresh

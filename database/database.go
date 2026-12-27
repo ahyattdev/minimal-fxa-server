@@ -46,6 +46,7 @@ type AuthCode struct {
 	CodeChallengeMethod string
 	State               string
 	KeysJWE             string // Sync key, encrypted by the browser for Firefox
+	SessionID           string // Session created by the same sign-in
 	UserID              string `gorm:"index"`
 	Email               string // User's email address
 	CreatedAt           time.Time
@@ -62,7 +63,10 @@ type OAuthToken struct {
 	Scope        string
 	DeviceID     *string
 	CreatedAt    time.Time
-	ExpiresAt    time.Time
+	ExpiresAt    time.Time // Of the access token
+	// Set only when the client was given the refresh token
+	LastUsedAt *time.Time
+	SessionID  string // Session created by the same sign-in
 }
 
 // Session represents a user session
@@ -152,6 +156,11 @@ func Connect(databaseURI string) (*gorm.DB, error) {
 	return db, nil
 }
 
+// RefreshTokenCutoff is the oldest last use at which a refresh token still works
+func RefreshTokenCutoff() time.Time {
+	return time.Now().Add(-30 * 24 * time.Hour)
+}
+
 // DeleteUnlinkedDevice removes a device once no session or token refers to it
 func DeleteUnlinkedDevice(db *gorm.DB, deviceID *string) error {
 	if deviceID == nil {
@@ -173,14 +182,15 @@ func startCleanupRoutine(db *gorm.DB) {
 	defer ticker.Stop()
 
 	// Run once at startup
-	cleanup(db)
+	Cleanup(db)
 
 	for range ticker.C {
-		cleanup(db)
+		Cleanup(db)
 	}
 }
 
-func cleanup(db *gorm.DB) {
+// Cleanup removes everything that has expired
+func Cleanup(db *gorm.DB) {
 	now := time.Now()
 
 	// Delete expired auth codes
@@ -189,11 +199,19 @@ func cleanup(db *gorm.DB) {
 		slog.Info("Cleaned up expired auth codes", "count", result.RowsAffected)
 	}
 
-	// Delete expired OAuth tokens (expired more than 7 days ago to allow for refresh)
-	expiredThreshold := now.Add(-7 * 24 * time.Hour)
-	result = db.Where("expires_at < ?", expiredThreshold).Delete(&OAuthToken{})
+	// Delete refresh tokens not used in 30 days, and other access token records
+	// 7 days after they expire
+	var tokens []OAuthToken
+	result = db.Clauses(clause.Returning{}).
+		Where("last_used_at < ? OR (last_used_at IS NULL AND expires_at < ?)", RefreshTokenCutoff(), now.Add(-7*24*time.Hour)).
+		Delete(&tokens)
 	if result.RowsAffected > 0 {
 		slog.Info("Cleaned up expired OAuth tokens", "count", result.RowsAffected)
+	}
+	for _, token := range tokens {
+		if err := DeleteUnlinkedDevice(db, token.DeviceID); err != nil {
+			slog.Error("Failed to delete device of expired token", "error", err)
+		}
 	}
 
 	// Delete stale sessions (not accessed in 30 days) and their devices

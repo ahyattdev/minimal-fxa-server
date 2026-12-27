@@ -10,6 +10,8 @@ dt { font-weight: 600; margin-top: 1rem; }
 dd { margin: 0; overflow-wrap: anywhere; }
 li { margin-bottom: .5rem; }
 small { display: block; opacity: .7; }
+button { margin-top: .25rem; }
+#error { color: #e5484d; }
 </style>
 </head>
 <body>
@@ -22,7 +24,8 @@ small { display: block; opacity: .7; }
 </dl>
 <h2>Devices</h2>
 <ul id="devices"></ul>
-<p>Sign-in is managed by your identity provider, so there is nothing to change here.</p>
+<p id="error" role="alert"></p>
+<p>Sign-in is managed by your identity provider. To sign out this device, use the Firefox menu.</p>
 </div>
 <script>
 'use strict';
@@ -48,6 +51,30 @@ async function deriveTokenId(sessionToken) {
   return Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
 }
 
+function signOutButton(authorization, device, item) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Sign out';
+  button.addEventListener('click', async () => {
+    if (!confirm('Sign out ' + device.name + '?')) return;
+    button.disabled = true;
+    $('error').textContent = '';
+    try {
+      const res = await fetch('/auth/v1/account/device/destroy', {
+        method: 'POST',
+        headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: device.id }),
+      });
+      if (!res.ok) throw new Error(res.status);
+      item.remove();
+    } catch {
+      $('error').textContent = 'Could not sign out ' + device.name + '.';
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 async function show(sessionToken) {
   const authorization = 'Bearer fxs_' + await deriveTokenId(sessionToken);
   const get = async path => {
@@ -67,8 +94,10 @@ async function show(sessionToken) {
     const item = document.createElement('li');
     item.textContent = device.name;
     const detail = document.createElement('small');
-    detail.textContent = device.type + ', registered ' + new Date(device.createdAt).toLocaleDateString();
+    detail.textContent = device.type + ', registered ' + new Date(device.createdAt).toLocaleDateString() +
+      (device.isCurrentDevice ? ', this device' : '');
     item.append(detail);
+    if (!device.isCurrentDevice) item.append(signOutButton(authorization, device, item));
     $('devices').append(item);
   }
   if (!devices.length) $('devices').textContent = 'No devices registered.';

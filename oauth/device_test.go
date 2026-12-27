@@ -133,7 +133,7 @@ func TestDeviceRegistration(t *testing.T) {
 
 	// Refresh token clients (mobile) reuse their device too
 	refresh := random()
-	db.Create(&database.OAuthToken{AccessToken: "a" + refresh, RefreshToken: refresh, UserID: userID, ExpiresAt: time.Now().Add(time.Hour)})
+	db.Create(&database.OAuthToken{AccessToken: "a" + refresh, RefreshToken: refresh, UserID: userID, ExpiresAt: time.Now().Add(time.Hour), LastUsedAt: now()})
 	_, m1 := register("Bearer "+refresh, `{"name":"phone","type":"mobile"}`)
 	_, m2 := register("Bearer "+refresh, `{"name":"phone","type":"mobile"}`)
 	if m1.ID == "" || m1.ID != m2.ID || count() != 3 {

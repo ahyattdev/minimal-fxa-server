@@ -215,6 +215,7 @@ func (h *Handler) completeSignin(tx *gorm.DB, req keysRequest) (map[string]any, 
 		return nil, err
 	}
 
+	sessionToken := generateHexString(64)
 	code := generateHexString(64)
 	if err := tx.Create(&database.AuthCode{
 		Code:                code,
@@ -223,6 +224,7 @@ func (h *Handler) completeSignin(tx *gorm.DB, req keysRequest) (map[string]any, 
 		CodeChallengeMethod: pending.CodeChallengeMethod,
 		State:               pending.State,
 		KeysJWE:             req.KeysJWE,
+		SessionID:           sessionToken,
 		UserID:              pending.UserID,
 		Email:               pending.Email,
 		CreatedAt:           time.Now(),
@@ -231,7 +233,6 @@ func (h *Handler) completeSignin(tx *gorm.DB, req keysRequest) (map[string]any, 
 		return nil, err
 	}
 
-	sessionToken := generateHexString(64)
 	tokenID, hawkKey, err := DeriveHawkCredentialsFromHex(sessionToken)
 	if err != nil {
 		return nil, err

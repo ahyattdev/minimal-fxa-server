@@ -83,6 +83,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Auth server endpoints
 	mux.HandleFunc("POST /auth/v1/oauth/token", h.handleAuthToken)
 	mux.HandleFunc("POST /auth/v1/account/device", h.handleDevice)
+	mux.HandleFunc("POST /auth/v1/account/device/destroy", h.handleDeviceDestroy)
 	mux.HandleFunc("GET /auth/v1/account/devices", h.handleDevices)
 	mux.HandleFunc("POST /auth/v1/account/devices/notify", h.handleDevicesNotify)
 	mux.HandleFunc("POST /auth/v1/account/devices/invoke_command", h.handleInvokeCommand)
@@ -263,6 +264,8 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 			Scope:        scope,
 			CreatedAt:    time.Now(),
 			ExpiresAt:    expiresAt,
+			LastUsedAt:   now(),
+			SessionID:    authCode.SessionID,
 		}
 		if err := tx.Create(oauthToken).Error; err != nil {
 			return err
@@ -499,7 +502,8 @@ func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err
 		// The FxA protocol uses refresh tokens as Bearer tokens for device API calls.
 		// Look up the token as a refresh token in the database.
 		var oauthToken database.OAuthToken
-		if err := h.db.Where("refresh_token = ? AND expires_at > ?", token, time.Now()).First(&oauthToken).Error; err == nil {
+		if err := h.db.Where("refresh_token = ? AND last_used_at > ?", token, database.RefreshTokenCutoff()).First(&oauthToken).Error; err == nil {
+			h.db.Model(&oauthToken).Update("last_used_at", time.Now())
 			return h.resolveUserEmail(oauthToken.UserID)
 		}
 
@@ -507,6 +511,18 @@ func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err
 	}
 
 	return "", "", fmt.Errorf("missing or invalid Authorization header")
+}
+
+// hasSessionCredentials reports whether the request claims to use a session
+// token. getUserFromRequest still has to verify it.
+func hasSessionCredentials(r *http.Request) bool {
+	authHeader := r.Header.Get("Authorization")
+	return strings.HasPrefix(authHeader, "Hawk ") || strings.HasPrefix(authHeader, "Bearer "+sessionBearerPrefix)
+}
+
+func now() *time.Time {
+	t := time.Now()
+	return &t
 }
 
 // credential selects the session or OAuth token row behind an already
@@ -645,6 +661,14 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 	// Handle fxa-credentials grant type (Mozilla-specific)
 	// Firefox uses this to get access tokens using session credentials
 	if req.GrantType == "fxa-credentials" {
+		// Otherwise an access token could renew itself forever
+		if !hasSessionCredentials(r) {
+			slog.Warn("fxa-credentials: not a session")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+			return
+		}
 		userID, email, err := h.getUserFromRequest(r)
 		if err != nil {
 			slog.Warn("fxa-credentials: failed to get user from request", "error", err)
@@ -660,7 +684,7 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 
 		ttl := req.TTL
-		if ttl <= 0 {
+		if ttl <= 0 || ttl > 3600 {
 			ttl = 3600
 		}
 
@@ -728,7 +752,7 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		// Use transaction to atomically update the token
 		err := h.db.Transaction(func(tx *gorm.DB) error {
 			var existingToken database.OAuthToken
-			if err := tx.Where("refresh_token = ?", req.RefreshToken).First(&existingToken).Error; err != nil {
+			if err := tx.Where("refresh_token = ? AND last_used_at > ?", req.RefreshToken, database.RefreshTokenCutoff()).First(&existingToken).Error; err != nil {
 				return err
 			}
 
@@ -752,6 +776,7 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 
 			existingToken.AccessToken = newAccessToken
 			existingToken.ExpiresAt = expiresAt
+			existingToken.LastUsedAt = now()
 			return tx.Save(&existingToken).Error
 		})
 
@@ -824,6 +849,8 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 			Scope:        scope,
 			CreatedAt:    time.Now(),
 			ExpiresAt:    expiresAt,
+			LastUsedAt:   now(),
+			SessionID:    authCode.SessionID,
 		}
 		return tx.Create(oauthToken).Error
 	})
