@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine AS builder
+FROM docker.io/library/golang:1.27.5-trixie AS builder
 
 WORKDIR /app
 
@@ -7,10 +7,10 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /minimal-fxa-server .
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /fxa-user ./cmd/fxa-user
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /minimal-fxa-server .
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /fxa-user ./cmd/fxa-user
 
-FROM alpine:3.23
+FROM docker.io/library/alpine:3.25.1
 
 LABEL org.opencontainers.image.source=https://github.com/ahyattdev/minimal-fxa-server
 
