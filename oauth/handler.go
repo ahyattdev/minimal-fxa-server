@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -757,8 +759,11 @@ func (h *Handler) verifyAccessToken(tokenString string) (jwt.MapClaims, error) {
 	return nil, fmt.Errorf("invalid token")
 }
 
+// sessionBearerPrefix marks a Bearer value as a session tokenId
+const sessionBearerPrefix = "fxs_"
+
 // getUserFromRequest extracts user ID and email from the Authorization header
-// Supports both Bearer tokens and Hawk authentication
+// Supports Hawk, typed Bearer session tokens, and Bearer access/refresh tokens
 func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err error) {
 	authHeader := r.Header.Get("Authorization")
 
@@ -770,6 +775,12 @@ func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err
 	// Try Bearer token authentication
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimPrefix(authHeader, "Bearer ")
+
+		// Newer Firefox sends "Bearer fxs_<tokenId>" instead of Hawk for
+		// session token requests. The tokenId is the same value Hawk sends as id.
+		if tokenID, ok := strings.CutPrefix(token, sessionBearerPrefix); ok {
+			return h.getUserFromSession(tokenID)
+		}
 
 		// Try JWT access token first
 		if claims, err := h.verifyAccessToken(token); err == nil {
@@ -804,6 +815,15 @@ func (h *Handler) resolveUserEmail(userID string) (string, string, error) {
 
 // getUserFromHawkAuth verifies Hawk authentication and returns the user
 func (h *Handler) getUserFromHawkAuth(r *http.Request) (userID, email string, err error) {
+	tokenID, err := h.verifyHawkAuth(r)
+	if err != nil {
+		return "", "", err
+	}
+	return h.getUserFromSession(tokenID)
+}
+
+// verifyHawkAuth verifies Hawk authentication and returns the session tokenId
+func (h *Handler) verifyHawkAuth(r *http.Request) (tokenID string, err error) {
 	// Use the hawk library for proper verification
 	hawkServer := hawk.NewServer(&hawkCredentialStore{db: h.db})
 
@@ -811,7 +831,7 @@ func (h *Handler) getUserFromHawkAuth(r *http.Request) (userID, email string, er
 	// Firefox computes MAC using the external URL, not the internal one seen by this server
 	parsedURL, err := url.Parse(h.baseURL)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid base URL configuration: %w", err)
+		return "", fmt.Errorf("invalid base URL configuration: %w", err)
 	}
 	externalHost := parsedURL.Host
 	if parsedURL.Port() == "" {
@@ -829,30 +849,23 @@ func (h *Handler) getUserFromHawkAuth(r *http.Request) (userID, email string, er
 	cred, err := hawkServer.Authenticate(r)
 	if err != nil {
 		slog.Warn("Hawk authentication failed", "error", err, "path", r.URL.Path, "host", r.Host, "externalHost", externalHost)
-		return "", "", fmt.Errorf("hawk authentication failed: %w", err)
+		return "", fmt.Errorf("hawk authentication failed: %w", err)
 	}
 
-	// Look up session by tokenId to get userId
+	return cred.ID, nil
+}
+
+// getUserFromSession returns the user owning the session with the given tokenId
+func (h *Handler) getUserFromSession(tokenID string) (userID, email string, err error) {
 	var session database.Session
-	if err := h.db.Where("token_id = ?", cred.ID).First(&session).Error; err != nil {
+	if err := h.db.Where("token_id = ?", tokenID).First(&session).Error; err != nil {
 		return "", "", fmt.Errorf("session not found for token")
 	}
 
 	// Update last access time
 	h.db.Model(&session).Update("last_access_at", time.Now())
 
-	// Get email from User table
-	var user database.User
-	if dbErr := h.db.Where("id = ?", session.UserID).First(&user).Error; dbErr == nil && user.Email != "" {
-		return session.UserID, user.Email, nil
-	}
-	// Fallback: check LocalUser table
-	var localUser database.LocalUser
-	if dbErr := h.db.Where("id = ?", session.UserID).First(&localUser).Error; dbErr == nil {
-		return session.UserID, localUser.Email, nil
-	}
-
-	return session.UserID, session.UserID + "@user", nil
+	return h.resolveUserEmail(session.UserID)
 }
 
 // hawkCredentialStore implements hawk.CredentialStore interface
@@ -864,8 +877,8 @@ type hawkCredentialStore struct {
 func (s *hawkCredentialStore) GetCredential(id string) (*hawk.Credential, error) {
 	var session database.Session
 	if err := s.db.Where("token_id = ?", id).First(&session).Error; err != nil {
-		slog.Warn("Hawk credential lookup failed", "tokenId", id, "error", err)
-		return nil, fmt.Errorf("unknown credential id: %s", id)
+		slog.Warn("Hawk credential lookup failed", "error", err)
+		return nil, fmt.Errorf("unknown credential id")
 	}
 
 	// HawkKey is stored as raw bytes, use directly
@@ -1487,11 +1500,68 @@ func (h *Handler) handleAccountKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSessionDestroy(w http.ResponseWriter, r *http.Request) {
+	// Only the session's own credentials can destroy it
+	var tokenID string
+	var err error
+	authHeader := r.Header.Get("Authorization")
+	if id, ok := strings.CutPrefix(authHeader, "Bearer "+sessionBearerPrefix); ok {
+		tokenID = id
+	} else if strings.HasPrefix(authHeader, "Hawk ") {
+		tokenID, err = h.verifyHawkAuth(r)
+	} else {
+		err = fmt.Errorf("missing session credentials")
+	}
+	if err != nil {
+		slog.Warn("Session destroy: authentication failed", "error", err)
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	result := h.db.Where("token_id = ?", tokenID).Delete(&database.Session{})
+	if result.Error != nil {
+		slog.Error("Failed to destroy session", "error", result.Error)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if result.RowsAffected == 0 {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte("{}"))
 }
 
+// handleOAuthDestroy revokes a refresh token. Access tokens are stateless JWTs,
+// so they stay valid until they expire. Possession of the token is the only
+// authorization needed, and unknown tokens succeed (RFC 7009).
 func (h *Handler) handleOAuthDestroy(w http.ResponseWriter, r *http.Request) {
+	// Firefox sends JSON, standard OAuth clients send a form (RFC 7009)
+	var req struct {
+		Token        string `json:"token"`
+		RefreshToken string `json:"refresh_token"`
+		AccessToken  string `json:"access_token"`
+	}
+	if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType == "application/x-www-form-urlencoded" {
+		req.Token = r.PostFormValue("token")
+	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		slog.Warn("Failed to decode destroy request", "error", err)
+	}
+
+	token := cmp.Or(req.Token, req.RefreshToken, req.AccessToken)
+	if token == "" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid_request"})
+		return
+	}
+
+	if err := h.db.Where("refresh_token = ?", token).Delete(&database.OAuthToken{}).Error; err != nil {
+		slog.Error("Failed to destroy token", "error", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte("{}"))
 }

@@ -1,7 +1,9 @@
 package database
 
 import (
+	"log"
 	"log/slog"
+	"os"
 	"time"
 
 	"gorm.io/driver/postgres"
@@ -87,7 +89,13 @@ type OIDCState struct {
 // Connect initializes the database connection and runs migrations
 func Connect(databaseURI string) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(databaseURI), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Warn),
+		// Query parameters include tokens, so they must never be logged
+		Logger: logger.New(log.New(os.Stdout, "\r\n", log.LstdFlags), logger.Config{
+			SlowThreshold:             200 * time.Millisecond,
+			LogLevel:                  logger.Warn,
+			IgnoreRecordNotFoundError: true,
+			ParameterizedQueries:      true,
+		}),
 	})
 	if err != nil {
 		return nil, err
