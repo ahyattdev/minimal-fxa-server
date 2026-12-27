@@ -64,6 +64,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Health check endpoint
 	mux.HandleFunc("GET /healthz", handleHealthCheck)
 
+	// Firefox links here for "Manage account", devices and avatar
+	mux.HandleFunc("GET /settings", handleSettings)
+	mux.HandleFunc("GET /settings/clients", handleSettings)
+	mux.HandleFunc("GET /settings/avatar/change", handleSettings)
+
 	mux.HandleFunc("GET /.well-known/openid-configuration", h.handleOpenIDConfiguration)
 	mux.HandleFunc("GET /{$}", h.handleAuthorizePage)
 	mux.HandleFunc("GET /authorization", h.handleAuthorizePage)

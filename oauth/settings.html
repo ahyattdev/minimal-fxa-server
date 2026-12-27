@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Account</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem; color-scheme: light dark; }
+dt { font-weight: 600; margin-top: 1rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+li { margin-bottom: .5rem; }
+small { display: block; opacity: .7; }
+</style>
+</head>
+<body>
+<h1>Account</h1>
+<p id="status">Loading...</p>
+<div id="account" hidden>
+<dl>
+<dt>Email</dt><dd id="email"></dd>
+<dt>Account ID</dt><dd id="uid"></dd>
+</dl>
+<h2>Devices</h2>
+<ul id="devices"></ul>
+<p>Sign-in is managed by your identity provider, so there is nothing to change here.</p>
+</div>
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+const messageId = crypto.randomUUID();
+let answered = false;
+
+function fail(message) {
+  $('status').textContent = message;
+}
+
+// The same derivation as oauth/hawk.go: the first 32 bytes are the tokenId
+async function deriveTokenId(sessionToken) {
+  const bytes = Uint8Array.from(sessionToken.match(/../g), b => parseInt(b, 16));
+  const key = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({
+    name: 'HKDF',
+    hash: 'SHA-256',
+    salt: new Uint8Array(),
+    info: new TextEncoder().encode('identity.mozilla.com/picl/v1/sessionToken'),
+  }, key, 256);
+  return Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function show(sessionToken) {
+  const authorization = 'Bearer fxs_' + await deriveTokenId(sessionToken);
+  const get = async path => {
+    const res = await fetch(path, { headers: { Authorization: authorization }, cache: 'no-store' });
+    if (!res.ok) throw new Error(res.status);
+    return res.json();
+  };
+  const [profile, devices] = await Promise.all([
+    get('/profile/v1/profile'),
+    get('/auth/v1/account/devices'),
+  ]);
+
+  $('email').textContent = profile.email;
+  $('uid').textContent = profile.uid;
+  devices.sort((a, b) => b.createdAt - a.createdAt);
+  for (const device of devices) {
+    const item = document.createElement('li');
+    item.textContent = device.name;
+    const detail = document.createElement('small');
+    detail.textContent = device.type + ', registered ' + new Date(device.createdAt).toLocaleDateString();
+    item.append(detail);
+    $('devices').append(item);
+  }
+  if (!devices.length) $('devices').textContent = 'No devices registered.';
+  $('account').hidden = false;
+  $('status').hidden = true;
+}
+
+// Ask Firefox who is signed in. The uid and email in the URL are not trusted.
+window.addEventListener('WebChannelMessageToContent', event => {
+  let detail = event.detail;
+  if (typeof detail === 'string') detail = JSON.parse(detail);
+  const message = detail && detail.message;
+  if (answered || !message || message.command !== 'fxaccounts:fxa_status' || message.messageId !== messageId) return;
+  answered = true;
+
+  const user = message.data && message.data.signedInUser;
+  if (!user || !user.sessionToken) {
+    fail('Sign in to Firefox to see your account.');
+    return;
+  }
+  show(user.sessionToken).catch(() => fail('Could not load your account. Try signing out of Firefox and back in.'));
+});
+
+window.dispatchEvent(new CustomEvent('WebChannelMessageToChrome', {
+  detail: JSON.stringify({
+    id: 'account_updates',
+    message: { command: 'fxaccounts:fxa_status', messageId, data: { service: 'sync' } },
+  }),
+}));
+
+setTimeout(() => {
+  if (!answered) fail('Open this page from a Firefox that is signed in to this server.');
+}, 5000);
+</script>
+</body>
+</html>
