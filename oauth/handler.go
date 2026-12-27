@@ -2,9 +2,6 @@ package oauth
 
 import (
 	"cmp"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -78,6 +75,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /{$}", h.handleLogin)
 	mux.HandleFunc("POST /authorization", h.handleLogin)
 	mux.HandleFunc("GET /oidc/callback", h.handleOIDCCallback)
+	mux.HandleFunc("POST /signin/keys", h.handleSigninKeys)
 	mux.HandleFunc("POST /oauth/v1/token", h.handleToken)
 	mux.HandleFunc("POST /oauth/v1/verify", h.handleVerify)
 	mux.HandleFunc("GET /oauth/v1/jwks", h.handleJWKS)
@@ -172,158 +170,8 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate OAuth authorization code
-	code := generateHexString(64)
-	state := r.FormValue("state")
-	userID := user.ID
-
-	slog.Info("User authenticated, generated auth code", "email", email)
-
-	// Store the auth code in database
-	authCode := &database.AuthCode{
-		Code:                code,
-		ClientID:            r.FormValue("client_id"),
-		CodeChallenge:       r.FormValue("code_challenge"),
-		CodeChallengeMethod: r.FormValue("code_challenge_method"),
-		State:               state,
-		KeysJWK:             r.FormValue("keys_jwk"),
-		UserID:              userID,
-		Email:               email,
-		CreatedAt:           time.Now(),
-		ExpiresAt:           time.Now().Add(10 * time.Minute),
-	}
-	if err := h.db.Create(authCode).Error; err != nil {
-		slog.Error("Failed to store auth code", "error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Generate a session token for this login (32 bytes = 64 hex chars)
-	sessionToken := generateHexString(64)
-
-	// Derive Hawk credentials from sessionToken
-	tokenID, hawkKey, err := DeriveHawkCredentialsFromHex(sessionToken)
-	if err != nil {
-		slog.Error("Failed to derive Hawk credentials", "error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Store session in database with Hawk credentials
-	session := &database.Session{
-		ID:           sessionToken,
-		TokenID:      tokenID,
-		HawkKey:      hawkKey,
-		UserID:       userID,
-		CreatedAt:    time.Now(),
-		LastAccessAt: time.Now(),
-	}
-	if err := h.db.Create(session).Error; err != nil {
-		slog.Error("Failed to store session", "error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Prepare OAuth data (for fxaccounts:oauth_login)
-	// Firefox expects these fields for OAuth login
-	oauthData := map[string]any{
-		"code":                code,
-		"state":               state,
-		"redirect":            "web",
-		"action":              "signin",
-		"uid":                 userID,
-		"email":               user.Email,
-		"verified":            user.Verified,
-		"sessionToken":        sessionToken,
-		"declinedSyncEngines": []string{},
-		"offeredSyncEngines":  []string{"bookmarks", "history", "passwords", "tabs", "addons", "preferences"},
-	}
-	oauthJSON, _ := json.Marshal(oauthData)
-
-	// Prepare login data (for fxaccounts:login - sets up user in Firefox)
-	loginData := map[string]any{
-		"uid":          userID,
-		"email":        user.Email,
-		"sessionToken": sessionToken,
-		"verified":     user.Verified,
-	}
-	loginJSON, _ := json.Marshal(loginData)
-
-	w.Header().Set("Content-Type", "text/html")
-	html := `<!DOCTYPE html>
-<html>
-<head><title>Signing in...</title></head>
-<body>
-<p id="status">Signing in...</p>
-<script>
-(function() {
-  const status = document.getElementById('status');
-  const loginData = ` + string(loginJSON) + `;
-  const oauthData = ` + string(oauthJSON) + `;
-  
-  function sendWebChannel(command, payload, messageId) {
-    if (!messageId) {
-      messageId = Date.now().toString(36) + '-' + Math.random().toString(36).substr(2);
-    }
-    const detail = {
-      id: 'account_updates',
-      message: {
-        command: command,
-        messageId: messageId,
-        data: payload
-      }
-    };
-    console.log('[FxA] Sending:', command, detail);
-    window.dispatchEvent(new CustomEvent('WebChannelMessageToChrome', {
-      detail: JSON.stringify(detail)
-    }));
-    return messageId;
-  }
-  
-  let loginAcknowledged = false;
-  
-  // Listen for responses from Firefox
-  window.addEventListener('WebChannelMessageToContent', function(e) {
-    console.log('[FxA] Received from Firefox:', e.detail);
-    let detail = e.detail;
-    if (typeof detail === 'string') {
-      try { detail = JSON.parse(detail); } catch(err) { return; }
-    }
-    const cmd = detail.message?.command;
-    const msgId = detail.message?.messageId;
-    const data = detail.message?.data;
-    
-    if (cmd === 'fxaccounts:can_link_account') {
-      sendWebChannel('fxaccounts:can_link_account', { ok: true }, msgId);
-    } else if (cmd === 'fxaccounts:login' && !data?.error) {
-      // Firefox acknowledged the login, now send OAuth
-      console.log('[FxA] Login acknowledged, sending OAuth login');
-      loginAcknowledged = true;
-      sendWebChannel('fxaccounts:oauth_login', oauthData);
-      console.log('[FxA] OAuth login sent with data:', oauthData);
-    } else if (cmd === 'fxaccounts:oauth_login' && !data?.error) {
-      status.textContent = 'Sign-in complete! You can close this tab.';
-    }
-  });
-  
-  status.textContent = 'Setting up account...';
-  
-  // Step 1: Send fxaccounts:login to set up user data in Firefox
-  console.log('[FxA] Sending login data:', loginData);
-  sendWebChannel('fxaccounts:login', loginData);
-  
-  // Fallback: if login doesn't get acknowledged within 2 seconds, try OAuth anyway
-  setTimeout(function() {
-    if (!loginAcknowledged) {
-      console.log('[FxA] Login not acknowledged, trying OAuth anyway');
-      sendWebChannel('fxaccounts:oauth_login', oauthData);
-    }
-  }, 2000);
-})();
-</script>
-</body>
-</html>`
-	w.Write([]byte(html))
+	slog.Info("User authenticated", "email", email)
+	h.startKeyStep(w, user, email, r.PostForm)
 }
 
 func (h *Handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
@@ -366,151 +214,8 @@ func (h *Handler) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate OAuth authorization code
-	code := generateHexString(64)
-	state := params.Get("state")
-	userID := user.ID
-
-	slog.Info("OIDC user authenticated, generated auth code", "email", user.Email)
-
-	// Store the auth code in database
-	authCode := &database.AuthCode{
-		Code:                code,
-		ClientID:            params.Get("client_id"),
-		CodeChallenge:       params.Get("code_challenge"),
-		CodeChallengeMethod: params.Get("code_challenge_method"),
-		State:               state,
-		KeysJWK:             params.Get("keys_jwk"),
-		UserID:              userID,
-		Email:               user.Email,
-		CreatedAt:           time.Now(),
-		ExpiresAt:           time.Now().Add(10 * time.Minute),
-	}
-	if err := h.db.Create(authCode).Error; err != nil {
-		slog.Error("Failed to store auth code", "error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Generate a session token (32 bytes = 64 hex chars)
-	sessionToken := generateHexString(64)
-
-	// Derive Hawk credentials from sessionToken
-	tokenID, hawkKey, err := DeriveHawkCredentialsFromHex(sessionToken)
-	if err != nil {
-		slog.Error("Failed to derive Hawk credentials", "error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Store session in database with Hawk credentials
-	session := &database.Session{
-		ID:           sessionToken,
-		TokenID:      tokenID,
-		HawkKey:      hawkKey,
-		UserID:       userID,
-		CreatedAt:    time.Now(),
-		LastAccessAt: time.Now(),
-	}
-	if err := h.db.Create(session).Error; err != nil {
-		slog.Error("Failed to store session", "error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Prepare OAuth data
-	oauthData := map[string]any{
-		"code":                code,
-		"state":               state,
-		"redirect":            "web",
-		"action":              "signin",
-		"uid":                 userID,
-		"email":               user.Email,
-		"verified":            user.Verified,
-		"sessionToken":        sessionToken,
-		"declinedSyncEngines": []string{},
-		"offeredSyncEngines":  []string{"bookmarks", "history", "passwords", "tabs", "addons", "preferences"},
-	}
-	oauthJSON, _ := json.Marshal(oauthData)
-
-	// Prepare login data
-	loginData := map[string]any{
-		"uid":          userID,
-		"email":        user.Email,
-		"sessionToken": sessionToken,
-		"verified":     user.Verified,
-	}
-	loginJSON, _ := json.Marshal(loginData)
-
-	// Return page with WebChannel message
-	w.Header().Set("Content-Type", "text/html")
-	html := `<!DOCTYPE html>
-<html>
-<head><title>Signing in...</title></head>
-<body>
-<p id="status">Signing in...</p>
-<script>
-(function() {
-  const status = document.getElementById('status');
-  const loginData = ` + string(loginJSON) + `;
-  const oauthData = ` + string(oauthJSON) + `;
-  
-  function sendWebChannel(command, payload, messageId) {
-    if (!messageId) {
-      messageId = Date.now().toString(36) + '-' + Math.random().toString(36).substr(2);
-    }
-    const detail = {
-      id: 'account_updates',
-      message: {
-        command: command,
-        messageId: messageId,
-        data: payload
-      }
-    };
-    console.log('[FxA] Sending:', command, detail);
-    window.dispatchEvent(new CustomEvent('WebChannelMessageToChrome', {
-      detail: JSON.stringify(detail)
-    }));
-    return messageId;
-  }
-  
-  let loginAcknowledged = false;
-  
-  window.addEventListener('WebChannelMessageToContent', function(e) {
-    console.log('[FxA] Received from Firefox:', e.detail);
-    let detail = e.detail;
-    if (typeof detail === 'string') {
-      try { detail = JSON.parse(detail); } catch(err) { return; }
-    }
-    const cmd = detail.message?.command;
-    const msgId = detail.message?.messageId;
-    const data = detail.message?.data;
-    
-    if (cmd === 'fxaccounts:can_link_account') {
-      sendWebChannel('fxaccounts:can_link_account', { ok: true }, msgId);
-    } else if (cmd === 'fxaccounts:login' && !data?.error) {
-      console.log('[FxA] Login acknowledged, sending OAuth login');
-      loginAcknowledged = true;
-      sendWebChannel('fxaccounts:oauth_login', oauthData);
-    } else if (cmd === 'fxaccounts:oauth_login' && !data?.error) {
-      status.textContent = 'Sign-in complete! You can close this tab.';
-    }
-  });
-  
-  status.textContent = 'Setting up account...';
-  console.log('[FxA] Sending login data:', loginData);
-  sendWebChannel('fxaccounts:login', loginData);
-  
-  setTimeout(function() {
-    if (!loginAcknowledged) {
-      console.log('[FxA] Login not acknowledged, trying OAuth anyway');
-      sendWebChannel('fxaccounts:oauth_login', oauthData);
-    }
-  }, 2000);
-})();
-</script>
-</body>
-</html>`
-	w.Write([]byte(html))
+	slog.Info("OIDC user authenticated", "email", user.Email)
+	h.startKeyStep(w, user, user.Email, params)
 }
 
 func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -582,14 +287,8 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 		"scope":         oauthToken.Scope,
 	}
 
-	// Generate keys_jwe if keys_jwk was provided
-	if authCode.KeysJWK != "" {
-		keysJWE, err := generateScopedKeysJWE(authCode.KeysJWK, authCode.UserID, keysChangedAt)
-		if err != nil {
-			slog.Warn("Failed to generate keys_jwe", "error", err)
-		} else {
-			response["keys_jwe"] = keysJWE
-		}
+	if authCode.KeysJWE != "" {
+		response["keys_jwe"] = authCode.KeysJWE
 	}
 
 	slog.Info("Token issued", "client_id", oauthToken.ClientID)
@@ -1145,14 +844,8 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		"scope":         oauthToken.Scope,
 	}
 
-	// Generate keys_jwe if keys_jwk was provided
-	if authCode.KeysJWK != "" {
-		keysJWE, err := generateScopedKeysJWE(authCode.KeysJWK, authCode.UserID, keysChangedAt)
-		if err != nil {
-			slog.Warn("Failed to generate keys_jwe", "error", err)
-		} else {
-			response["keys_jwe"] = keysJWE
-		}
+	if authCode.KeysJWE != "" {
+		response["keys_jwe"] = authCode.KeysJWE
 	}
 
 	slog.Info("Token issued", "client_id", oauthToken.ClientID)
@@ -1679,171 +1372,6 @@ func base64URLDecode(s string) ([]byte, error) {
 		s += "="
 	}
 	return base64.URLEncoding.DecodeString(s)
-}
-
-// generateScopedKeysJWE creates a JWE containing scoped keys encrypted with the client's public key
-// userID and keysChangedAt are used to derive stable keys - the same user gets the same sync key
-// keysChangedAt must match the fxa-generation claim in the JWT token
-func generateScopedKeysJWE(keysJWKBase64 string, userID string, keysChangedAt int64) (string, error) {
-	if keysJWKBase64 == "" {
-		return "", fmt.Errorf("no keys_jwk provided")
-	}
-
-	// Decode the client's public key (JWK)
-	jwkBytes, err := base64URLDecode(keysJWKBase64)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode keys_jwk: %w", err)
-	}
-
-	var clientJWK struct {
-		Crv string `json:"crv"`
-		Kty string `json:"kty"`
-		X   string `json:"x"`
-		Y   string `json:"y"`
-	}
-	if err := json.Unmarshal(jwkBytes, &clientJWK); err != nil {
-		return "", fmt.Errorf("failed to parse keys_jwk: %w", err)
-	}
-
-	if clientJWK.Kty != "EC" || clientJWK.Crv != "P-256" {
-		return "", fmt.Errorf("unsupported key type: %s/%s", clientJWK.Kty, clientJWK.Crv)
-	}
-
-	// Decode X and Y coordinates
-	xBytes, err := base64URLDecode(clientJWK.X)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode X: %w", err)
-	}
-	yBytes, err := base64URLDecode(clientJWK.Y)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode Y: %w", err)
-	}
-
-	// Build the client's public key
-	clientPubKeyBytes := make([]byte, 65)
-	clientPubKeyBytes[0] = 0x04 // Uncompressed point
-	copy(clientPubKeyBytes[1:33], xBytes)
-	copy(clientPubKeyBytes[33:65], yBytes)
-
-	clientPubKey, err := ecdh.P256().NewPublicKey(clientPubKeyBytes)
-	if err != nil {
-		return "", fmt.Errorf("failed to create client public key: %w", err)
-	}
-
-	// Generate ephemeral key pair for ECDH
-	ephemeralPrivKey, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate ephemeral key: %w", err)
-	}
-	ephemeralPubKey := ephemeralPrivKey.PublicKey()
-
-	// Perform ECDH to get shared secret
-	sharedSecret, err := ephemeralPrivKey.ECDH(clientPubKey)
-	if err != nil {
-		return "", fmt.Errorf("ECDH failed: %w", err)
-	}
-
-	// Derive encryption key using Concat KDF (simplified HKDF for JWE ECDH-ES)
-	// For ECDH-ES+A256GCM, we need a 256-bit key
-	algID := []byte{0, 0, 0, 7, 'A', '2', '5', '6', 'G', 'C', 'M'}
-	apu := []byte{}                  // No PartyUInfo
-	apv := []byte{}                  // No PartyVInfo
-	keyDataLen := []byte{0, 0, 1, 0} // 256 bits
-
-	// Concat KDF: SHA-256(counter || Z || AlgorithmID || PartyUInfo || PartyVInfo || SuppPubInfo)
-	kdfInput := make([]byte, 0, 4+len(sharedSecret)+len(algID)+4+len(apu)+4+len(apv)+len(keyDataLen))
-	kdfInput = append(kdfInput, 0, 0, 0, 1) // counter = 1
-	kdfInput = append(kdfInput, sharedSecret...)
-	kdfInput = append(kdfInput, algID...)
-	kdfInput = append(kdfInput, 0, 0, 0, 0) // apu length = 0
-	kdfInput = append(kdfInput, apu...)
-	kdfInput = append(kdfInput, 0, 0, 0, 0) // apv length = 0
-	kdfInput = append(kdfInput, apv...)
-	kdfInput = append(kdfInput, keyDataLen...)
-
-	derivedKeyHash := sha256.Sum256(kdfInput)
-	derivedKey := derivedKeyHash[:32]
-
-	// Derive deterministic sync key from userID and keysChangedAt
-	// This ensures the same user always gets the same sync key (until keysChangedAt changes)
-	// Must be 64 bytes: first 32 for encryption, last 32 for HMAC
-	keyMaterial := fmt.Sprintf("%s:%d:sync-key-material", userID, keysChangedAt)
-	syncKeyHash1 := sha256.Sum256([]byte(keyMaterial + ":part1"))
-	syncKeyHash2 := sha256.Sum256([]byte(keyMaterial + ":part2"))
-	syncKey := make([]byte, 64)
-	copy(syncKey[:32], syncKeyHash1[:])
-	copy(syncKey[32:], syncKeyHash2[:])
-
-	// Derive deterministic fingerprint from userID and keysChangedAt
-	fingerprintHash := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:fingerprint", userID, keysChangedAt)))
-	fingerprint := fingerprintHash[:16]
-
-	// kid format: "timestamp-fingerprint" where timestamp must match fxa-generation in JWT
-	// keysChangedAt is in seconds, which matches fxa-generation
-	syncKid := fmt.Sprintf("%d-%s", keysChangedAt, base64URLEncode(fingerprint))
-
-	// Create scoped keys payload - each key needs "scope" field matching the key name
-	scopedKeys := map[string]any{
-		"https://identity.mozilla.com/apps/oldsync": map[string]any{
-			"scope": "https://identity.mozilla.com/apps/oldsync",
-			"kty":   "oct",
-			"kid":   syncKid,
-			"k":     base64URLEncode(syncKey),
-		},
-	}
-	plaintext, _ := json.Marshal(scopedKeys)
-
-	// Build JWE header first (needed for additionalData)
-	ephPubBytes := ephemeralPubKey.Bytes()
-	ephX := base64URLEncode(ephPubBytes[1:33])
-	ephY := base64URLEncode(ephPubBytes[33:65])
-
-	header := map[string]any{
-		"alg": "ECDH-ES",
-		"enc": "A256GCM",
-		"epk": map[string]string{
-			"kty": "EC",
-			"crv": "P-256",
-			"x":   ephX,
-			"y":   ephY,
-		},
-	}
-	headerJSON, _ := json.Marshal(header)
-	headerB64 := base64URLEncode(headerJSON)
-
-	// Encrypt with AES-256-GCM
-	// additionalData is the base64url-encoded header (as bytes)
-	block, err := aes.NewCipher(derivedKey)
-	if err != nil {
-		return "", fmt.Errorf("failed to create cipher: %w", err)
-	}
-	aesGCM, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", fmt.Errorf("failed to create GCM: %w", err)
-	}
-
-	iv := make([]byte, 12)
-	rand.Read(iv)
-
-	// additionalData must be the UTF-8 bytes of the base64url-encoded header
-	additionalData := []byte(headerB64)
-	ciphertext := aesGCM.Seal(nil, iv, plaintext, additionalData)
-
-	// Split ciphertext and tag (GCM tag is appended at the end)
-	tagSize := aesGCM.Overhead()
-	encryptedContent := ciphertext[:len(ciphertext)-tagSize]
-	authTag := ciphertext[len(ciphertext)-tagSize:]
-
-	// Construct JWE: header.encryptedKey.iv.ciphertext.tag
-	// For ECDH-ES (direct key agreement), encrypted key is empty
-	jwe := fmt.Sprintf("%s..%s.%s.%s",
-		headerB64,
-		base64URLEncode(iv),
-		base64URLEncode(encryptedContent),
-		base64URLEncode(authTag),
-	)
-
-	return jwe, nil
 }
 
 const loginHTML = `<!DOCTYPE html>

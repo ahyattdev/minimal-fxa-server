@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sync passphrase</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 24rem; margin: 3rem auto; padding: 0 1rem; color-scheme: light dark; }
+label { display: block; margin-top: 1rem; font-weight: 600; }
+input { box-sizing: border-box; width: 100%; padding: .5rem; font-size: 1rem; }
+button { margin-top: 1rem; padding: .5rem 1rem; font-size: 1rem; }
+.link { background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
+#error { color: #e5484d; }
+[hidden] { display: none; }
+</style>
+</head>
+<body data-config="{{.}}">
+<h1>Sync passphrase</h1>
+<p id="help"></p>
+<form id="form">
+<input type="email" id="username" autocomplete="username" readonly hidden>
+<label for="passphrase">Passphrase</label>
+<input type="password" id="passphrase" required autofocus>
+<div id="confirmation">
+<label for="confirm">Repeat passphrase</label>
+<input type="password" id="confirm" autocomplete="new-password">
+</div>
+<button type="submit" id="submit">Continue</button>
+</form>
+<p id="error" role="alert"></p>
+<p><button type="button" class="link" id="reset" hidden>Forgot your passphrase?</button></p>
+<p id="status" role="status"></p>
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+const config = JSON.parse(document.body.dataset.config);
+const scope = 'https://identity.mozilla.com/apps/oldsync';
+const minLength = 12;
+const utf8 = s => new TextEncoder().encode(s);
+let mode = config.unlock ? 'unlock' : 'set';
+let resetting = false;
+
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64url(text) {
+  return Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+}
+
+function concat(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+const uint32 = n => new Uint8Array([n >>> 24, n >>> 16, n >>> 8, n]);
+
+async function sha256(bytes) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+// The 64 byte sync key. Changing anything here locks everyone out.
+async function deriveKey(passphrase, params) {
+  const material = await crypto.subtle.importKey('raw', utf8(passphrase.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({
+    name: 'PBKDF2',
+    hash: 'SHA-256',
+    salt: utf8('minimal-fxa-sync-v1:' + params.salt),
+    iterations: params.iterations,
+  }, material, 512));
+}
+
+// A JWE (ECDH-ES, A256GCM) that only the requesting Firefox can open
+async function encryptFor(jwk, plaintext) {
+  const theirs = await crypto.subtle.importKey('jwk', { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y },
+    { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ephemeral = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: theirs }, ephemeral.privateKey, 256));
+  const algorithm = utf8('A256GCM');
+  const derived = await sha256(concat(uint32(1), shared, uint32(algorithm.length), algorithm, uint32(0), uint32(0), uint32(256)));
+  const key = await crypto.subtle.importKey('raw', derived, 'AES-GCM', false, ['encrypt']);
+
+  const epk = await crypto.subtle.exportKey('jwk', ephemeral.publicKey);
+  const header = base64url(utf8(JSON.stringify({ alg: 'ECDH-ES', enc: 'A256GCM', epk: { kty: 'EC', crv: 'P-256', x: epk.x, y: epk.y } })));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: utf8(header) }, key, plaintext));
+  return [header, '', base64url(iv), base64url(sealed.slice(0, -16)), base64url(sealed.slice(-16))].join('.');
+}
+
+async function wrapKey(passphrase, params) {
+  const key = await deriveKey(passphrase, params);
+  const fingerprint = base64url((await sha256(key)).slice(0, 16));
+  const scopedKeys = { [scope]: { scope, kty: 'oct', kid: params.keysChangedAt + '-' + fingerprint, k: base64url(key) } };
+  const jwk = JSON.parse(new TextDecoder().decode(fromBase64url(config.keysJwk)));
+  return { fingerprint, keys_jwe: await encryptFor(jwk, utf8(JSON.stringify(scopedKeys))) };
+}
+
+function render() {
+  const setting = mode === 'set';
+  $('confirmation').hidden = !setting;
+  $('confirm').required = setting;
+  $('passphrase').autocomplete = setting ? 'new-password' : 'current-password';
+  $('reset').hidden = !config.unlock;
+  $('reset').textContent = resetting ? 'Back' : 'Forgot your passphrase?';
+  if (resetting) {
+    $('help').textContent = 'Choosing a new passphrase signs out all your devices. Data on the server cannot be read without the old one, so your devices upload theirs again.';
+  } else if (setting) {
+    $('help').textContent = 'Choose a passphrase of at least ' + minLength + ' characters. It encrypts your synced data and is never sent to the server. If you lose it, the data on the server cannot be recovered. Save it in a password manager.';
+  } else {
+    $('help').textContent = 'Enter your sync passphrase.';
+  }
+}
+
+const errors = {
+  wrong_passphrase: 'Wrong passphrase.',
+  expired: 'This page has expired. Start signing in again from Firefox.',
+  conflict: 'The passphrase was changed elsewhere. Start signing in again from Firefox.',
+};
+
+async function submit(event) {
+  event.preventDefault();
+  const passphrase = $('passphrase').value;
+  $('error').textContent = '';
+  if (mode === 'set') {
+    if (passphrase.length < minLength) return $('error').textContent = 'Use at least ' + minLength + ' characters.';
+    if (passphrase !== $('confirm').value) return $('error').textContent = 'The passphrases do not match.';
+  }
+
+  $('submit').disabled = true;
+  $('status').textContent = 'Encrypting...';
+  try {
+    const wrapped = await wrapKey(passphrase, mode === 'set' ? config.setup : config.unlock);
+    const res = await fetch('/signin/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: config.token, mode, ...wrapped }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(errors[body.error] || 'Sign-in failed. Try again.');
+    $('passphrase').value = $('confirm').value = '';
+    $('form').hidden = $('reset').hidden = true;
+    $('help').textContent = '';
+    finish(body);
+  } catch (err) {
+    $('error').textContent = err.message;
+    $('status').textContent = '';
+    $('submit').disabled = false;
+  }
+}
+
+// Hand the session and authorization code to Firefox
+function finish(result) {
+  const send = (command, data, messageId = crypto.randomUUID()) => {
+    window.dispatchEvent(new CustomEvent('WebChannelMessageToChrome', {
+      detail: JSON.stringify({ id: 'account_updates', message: { command, messageId, data } }),
+    }));
+  };
+  let sentCode = false;
+  const sendCode = () => {
+    if (sentCode) return;
+    sentCode = true;
+    send('fxaccounts:oauth_login', {
+      code: result.code,
+      state: result.state,
+      redirect: 'web',
+      action: 'signin',
+      uid: result.uid,
+      email: result.email,
+      verified: result.verified,
+      sessionToken: result.sessionToken,
+      declinedSyncEngines: [],
+      offeredSyncEngines: ['bookmarks', 'history', 'passwords', 'tabs', 'addons', 'preferences'],
+    });
+  };
+
+  window.addEventListener('WebChannelMessageToContent', event => {
+    let detail = event.detail;
+    if (typeof detail === 'string') detail = JSON.parse(detail);
+    const message = detail && detail.message;
+    if (!message || message.data?.error) return;
+    if (message.command === 'fxaccounts:can_link_account') {
+      send(message.command, { ok: true }, message.messageId);
+    } else if (message.command === 'fxaccounts:login') {
+      sendCode();
+    } else if (message.command === 'fxaccounts:oauth_login') {
+      $('status').textContent = 'Sign-in complete! You can close this tab.';
+    }
+  });
+
+  $('status').textContent = 'Setting up account...';
+  send('fxaccounts:login', { uid: result.uid, email: result.email, sessionToken: result.sessionToken, verified: result.verified });
+  setTimeout(sendCode, 2000);
+}
+
+$('username').value = config.email;
+$('form').addEventListener('submit', submit);
+$('reset').addEventListener('click', () => {
+  resetting = !resetting;
+  mode = resetting ? 'set' : 'unlock';
+  $('error').textContent = '';
+  render();
+});
+render();
+</script>
+</body>
+</html>

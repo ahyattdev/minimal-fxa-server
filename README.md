@@ -73,6 +73,18 @@ kubectl exec -it <pod> -- fxa-user create admin@example.com
 
 Set `AUTH_METHOD=oidc` and configure the OIDC environment variables. Users will be redirected to your identity provider for authentication.
 
+## Sync Passphrase
+
+After authenticating, users enter a sync passphrase. The browser derives the sync
+key from it (PBKDF2-SHA256, 600,000 iterations, per-user salt) and sends the
+server only a copy encrypted for Firefox, plus a short hash of the key to catch
+typos. A lost passphrase cannot be recovered: resetting it signs out every device
+and starts with empty server storage, which the devices then upload again.
+
+The page doing the encryption is served by this server, so a tampered server
+could capture a passphrase. A weak passphrase can be guessed from a stolen
+database, so use a long random one.
+
 ## API Endpoints
 
 ### Autoconfig

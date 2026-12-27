@@ -19,7 +19,7 @@ code { overflow-wrap: anywhere; }
 <li>Open <code>about:config</code>.</li>
 <li>Set <code>identity.fxaccounts.autoconfig.uri</code> to <code>{{.Accounts}}</code>.{{if .Insecure}} Also set <code>identity.fxaccounts.allowHttp</code> to <code>true</code>.{{end}}</li>
 <li>Restart Firefox.</li>
-<li>Sign in and turn on sync.</li>
+<li>Sign in, enter your sync passphrase and turn on sync.</li>
 </ol>
 
 <h2>Firefox for Android</h2>
@@ -28,7 +28,7 @@ code { overflow-wrap: anywhere; }
 <li>Go back to Settings and open Sync Debug at the top.</li>
 <li>Set Custom Accounts Server to <code>{{.Accounts}}</code>.</li>
 <li>Set Custom Sync Server to <code>{{.Sync}}</code>.</li>
-<li>Restart the app and sign in (choose "Use email instead").</li>
+<li>Restart the app and sign in (choose "Use email instead"). Enter your sync passphrase when asked.</li>
 </ol>
 </body>
 </html>

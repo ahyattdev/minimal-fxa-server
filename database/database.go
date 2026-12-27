@@ -45,7 +45,7 @@ type AuthCode struct {
 	CodeChallenge       string
 	CodeChallengeMethod string
 	State               string
-	KeysJWK             string
+	KeysJWE             string // Sync key, encrypted by the browser for Firefox
 	UserID              string `gorm:"index"`
 	Email               string // User's email address
 	CreatedAt           time.Time
@@ -82,6 +82,27 @@ type User struct {
 	Email         string `gorm:"index"`      // User's email address
 	KeysChangedAt int64  // Unix timestamp, set once on first login, used in JWT fxa-generation
 	CreatedAt     time.Time
+	// How the sync passphrase becomes the key. None of these is the key.
+	KeySalt        string
+	KeyIterations  int
+	KeyFingerprint string // Catches a mistyped passphrase
+}
+
+// PendingLogin is an authenticated sign-in waiting for the sync passphrase
+type PendingLogin struct {
+	ID                  string `gorm:"primaryKey"`
+	UserID              string `gorm:"not null"`
+	Email               string // Stored on the user
+	AccountEmail        string // Reported to Firefox
+	Verified            bool
+	ClientID            string
+	State               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	ReplacesKeys        int64 // KeysChangedAt of the passphrase at page load, or 0
+	NewSalt             string
+	NewKeysChangedAt    int64
+	ExpiresAt           time.Time
 }
 
 // LocalUser represents a locally authenticated user with password
@@ -118,7 +139,7 @@ func Connect(databaseURI string) (*gorm.DB, error) {
 	slog.Info("Connected to database")
 
 	// Auto-migrate schemas
-	err = db.AutoMigrate(&Device{}, &AuthCode{}, &OAuthToken{}, &Session{}, &User{}, &LocalUser{}, &OIDCState{}, &DeviceCommand{})
+	err = db.AutoMigrate(&Device{}, &AuthCode{}, &OAuthToken{}, &Session{}, &User{}, &LocalUser{}, &OIDCState{}, &DeviceCommand{}, &PendingLogin{})
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +210,7 @@ func cleanup(db *gorm.DB) {
 	}
 
 	db.Where("expires_at < ?", now).Delete(&DeviceCommand{})
+	db.Where("expires_at < ?", now).Delete(&PendingLogin{})
 
 	// Delete expired OIDC states
 	result = db.Where("expires_at < ?", now).Delete(&OIDCState{})

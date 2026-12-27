@@ -14,14 +14,18 @@ import (
 //go:embed settings.html
 var settingsHTML string
 
-// settingsCSP only allows the page's own inline script and style
-var settingsCSP = "default-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" +
-	"; script-src " + inlineHash("script") +
-	"; style-src " + inlineHash("style")
+var settingsCSP = pageCSP(settingsHTML)
+
+// pageCSP only allows the page's own inline script and style
+func pageCSP(page string) string {
+	return "default-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" +
+		"; script-src " + inlineHash(page, "script") +
+		"; style-src " + inlineHash(page, "style")
+}
 
 // inlineHash returns the CSP source for the contents of the page's inline tag
-func inlineHash(tag string) string {
-	_, rest, _ := strings.Cut(settingsHTML, "<"+tag+">")
+func inlineHash(page, tag string) string {
+	_, rest, _ := strings.Cut(page, "<"+tag+">")
 	content, _, _ := strings.Cut(rest, "</"+tag+">")
 	sum := sha256.Sum256([]byte(content))
 	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
