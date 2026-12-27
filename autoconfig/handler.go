@@ -30,6 +30,8 @@ func NewHandler(baseURL, syncServerURL string) *Handler {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /.well-known/fxa-client-configuration", h.handleClientConfiguration)
+	mux.HandleFunc("GET /connect_another_device", h.handleConnect)
+	mux.HandleFunc("GET /pair", h.handleConnect)
 }
 
 func (h *Handler) handleClientConfiguration(w http.ResponseWriter, r *http.Request) {

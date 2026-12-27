@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Connect another device</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem; color-scheme: light dark; }
+li { margin-bottom: .5rem; }
+code { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Connect another device</h1>
+<p>Pairing with a QR code is not supported. Point the other device at this server, then sign in.</p>
+
+<h2>Firefox for desktop</h2>
+<ol>
+<li>Open <code>about:config</code>.</li>
+<li>Set <code>identity.fxaccounts.autoconfig.uri</code> to <code>{{.Accounts}}</code>.{{if .Insecure}} Also set <code>identity.fxaccounts.allowHttp</code> to <code>true</code>.{{end}}</li>
+<li>Restart Firefox.</li>
+<li>Sign in and turn on sync.</li>
+</ol>
+
+<h2>Firefox for Android</h2>
+<ol>
+<li>Go to Settings, then About Firefox, and tap the logo 5 times.</li>
+<li>Go back to Settings and open Sync Debug at the top.</li>
+<li>Set Custom Accounts Server to <code>{{.Accounts}}</code>.</li>
+<li>Set Custom Sync Server to <code>{{.Sync}}</code>.</li>
+<li>Restart the app and sign in (choose "Use email instead").</li>
+</ol>
+</body>
+</html>
