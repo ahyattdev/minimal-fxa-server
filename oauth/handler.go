@@ -10,12 +10,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/hiyosi/hawk"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // VAPIDConfig holds Web Push VAPID configuration
@@ -84,6 +87,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/v1/account/device", h.handleDevice)
 	mux.HandleFunc("GET /auth/v1/account/devices", h.handleDevices)
 	mux.HandleFunc("POST /auth/v1/account/devices/notify", h.handleDevicesNotify)
+	mux.HandleFunc("POST /auth/v1/account/devices/invoke_command", h.handleInvokeCommand)
 	mux.HandleFunc("GET /auth/v1/account/device/commands", h.handleDeviceCommands)
 	mux.HandleFunc("GET /auth/v1/account/attached_clients", h.handleAttachedClients)
 	mux.HandleFunc("GET /auth/v1/recovery_email/status", h.handleRecoveryEmailStatus)
@@ -767,6 +771,11 @@ func (h *Handler) verifyAccessToken(tokenString string) (jwt.MapClaims, error) {
 // sessionBearerPrefix marks a Bearer value as a session tokenId
 const sessionBearerPrefix = "fxs_"
 
+var (
+	hawkIDPattern    = regexp.MustCompile(`\bid="([^"]+)"`)
+	errUnknownDevice = errors.New("unknown device")
+)
+
 // getUserFromRequest extracts user ID and email from the Authorization header
 // Supports Hawk, typed Bearer session tokens, and Bearer access/refresh tokens
 func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err error) {
@@ -804,6 +813,33 @@ func (h *Handler) getUserFromRequest(r *http.Request) (userID, email string, err
 	}
 
 	return "", "", fmt.Errorf("missing or invalid Authorization header")
+}
+
+// credential selects the session or OAuth token row behind an already
+// authenticated request
+func (h *Handler) credential(db *gorm.DB, r *http.Request) *gorm.DB {
+	authHeader := r.Header.Get("Authorization")
+	token, isBearer := strings.CutPrefix(authHeader, "Bearer ")
+	if !isBearer {
+		var tokenID string
+		if match := hawkIDPattern.FindStringSubmatch(authHeader); match != nil {
+			tokenID = match[1]
+		}
+		return db.Model(&database.Session{}).Where("token_id = ?", tokenID)
+	}
+	if tokenID, ok := strings.CutPrefix(token, sessionBearerPrefix); ok {
+		return db.Model(&database.Session{}).Where("token_id = ?", tokenID)
+	}
+	return db.Model(&database.OAuthToken{}).Where("access_token = ? OR refresh_token = ?", token, token)
+}
+
+// currentDeviceID returns the device making the request, if it has registered
+func (h *Handler) currentDeviceID(r *http.Request) string {
+	var linked struct{ DeviceID *string }
+	if err := h.credential(h.db, r).Select("device_id").Take(&linked).Error; err != nil || linked.DeviceID == nil {
+		return ""
+	}
+	return *linked.DeviceID
 }
 
 func (h *Handler) resolveUserEmail(userID string) (string, string, error) {
@@ -1140,14 +1176,9 @@ func (h *Handler) handleDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get access token from Authorization header
-	var accessToken string
-	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
-		accessToken = strings.TrimPrefix(authHeader, "Bearer ")
-	}
-
-	// Parse request body for device info
+	// Parse request body for device info. Updates only include what changed.
 	var req struct {
+		ID                string            `json:"id"`
 		Name              string            `json:"name"`
 		Type              string            `json:"type"`
 		PushCallback      *string           `json:"pushCallback"`
@@ -1158,70 +1189,94 @@ func (h *Handler) handleDevice(w http.ResponseWriter, r *http.Request) {
 	// Ignore decode errors - use defaults if body is empty/invalid
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	if req.Name == "" {
-		req.Name = "Firefox"
-	}
-	if req.Type == "" {
-		req.Type = "desktop"
-	}
-
-	deviceID := generateRandomString(32)
-
-	// Store device and link to OAuth token in a transaction
-	device := &database.Device{
-		ID:            deviceID,
-		UserID:        userID,
-		Name:          req.Name,
-		Type:          req.Type,
-		PushCallback:  req.PushCallback,
-		PushPublicKey: req.PushPublicKey,
-		PushAuthKey:   req.PushAuthKey,
-		CreatedAt:     time.Now(),
-		LastAccessAt:  time.Now(),
-	}
-
+	var device database.Device
 	err = h.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(device).Error; err != nil {
+		// Locking the credential stops concurrent requests both creating a device
+		credential := h.credential(tx, r)
+		var linked struct{ DeviceID *string }
+		if err := credential.Session(&gorm.Session{}).Clauses(clause.Locking{Strength: "UPDATE"}).Select("device_id").Take(&linked).Error; err != nil {
 			return err
 		}
 
-		// Link device to the OAuth token used for this request
-		if accessToken != "" {
-			if err := tx.Model(&database.OAuthToken{}).
-				Where("access_token = ?", accessToken).
-				Update("device_id", deviceID).Error; err != nil {
-				return err
+		// An explicit id wins, otherwise reuse the device of this credential
+		id := req.ID
+		if id == "" && linked.DeviceID != nil {
+			id = *linked.DeviceID
+		}
+		err := gorm.ErrRecordNotFound
+		if id != "" {
+			err = tx.Where("id = ? AND user_id = ?", id, userID).Take(&device).Error
+		}
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound) && req.ID != "":
+			return errUnknownDevice
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			device = database.Device{
+				ID:        generateRandomString(32),
+				UserID:    userID,
+				Name:      "Firefox",
+				Type:      "desktop",
+				CreatedAt: time.Now(),
 			}
+		case err != nil:
+			return err
 		}
 
-		return nil
+		device.Name = cmp.Or(req.Name, device.Name)
+		device.Type = cmp.Or(req.Type, device.Type)
+		device.PushCallback = cmp.Or(req.PushCallback, device.PushCallback)
+		device.PushPublicKey = cmp.Or(req.PushPublicKey, device.PushPublicKey)
+		device.PushAuthKey = cmp.Or(req.PushAuthKey, device.PushAuthKey)
+		if req.AvailableCommands != nil {
+			device.AvailableCommands = req.AvailableCommands
+		}
+		device.LastAccessAt = time.Now()
+		if err := tx.Save(&device).Error; err != nil {
+			return err
+		}
+
+		return credential.Session(&gorm.Session{}).Update("device_id", device.ID).Error
 	})
 
+	if errors.Is(err, errUnknownDevice) {
+		writeUnknownDevice(w)
+		return
+	}
 	if err != nil {
-		slog.Error("Failed to create device", "error", err)
+		slog.Error("Failed to register device", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
-	availableCommands := req.AvailableCommands
-	if availableCommands == nil {
-		availableCommands = map[string]string{}
-	}
-
 	response := map[string]any{
-		"id":                  deviceID,
+		"id":                  device.ID,
 		"name":                device.Name,
 		"type":                device.Type,
 		"pushCallback":        device.PushCallback,
 		"pushPublicKey":       device.PushPublicKey,
 		"pushAuthKey":         device.PushAuthKey,
 		"pushEndpointExpired": false,
-		"availableCommands":   availableCommands,
+		"availableCommands":   commandsOf(device),
 		"createdAt":           device.CreatedAt.UnixMilli(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
+}
+
+// writeUnknownDevice makes Firefox forget the id and register again
+func writeUnknownDevice(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	json.NewEncoder(w).Encode(map[string]any{"code": 400, "errno": 123, "error": "Unknown device"})
+}
+
+// commandsOf returns the device's commands, which clients expect to be an object
+func commandsOf(device database.Device) map[string]string {
+	if device.AvailableCommands == nil {
+		return map[string]string{}
+	}
+	return device.AvailableCommands
 }
 
 func (h *Handler) handleDevices(w http.ResponseWriter, r *http.Request) {
@@ -1233,15 +1288,7 @@ func (h *Handler) handleDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find current device from the access token
-	var currentDeviceID string
-	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
-		accessToken := strings.TrimPrefix(authHeader, "Bearer ")
-		var token database.OAuthToken
-		if err := h.db.Where("access_token = ?", accessToken).First(&token).Error; err == nil && token.DeviceID != nil {
-			currentDeviceID = *token.DeviceID
-		}
-	}
+	currentDeviceID := h.currentDeviceID(r)
 
 	// Get devices from database
 	var devices []database.Device
@@ -1263,7 +1310,7 @@ func (h *Handler) handleDevices(w http.ResponseWriter, r *http.Request) {
 			"pushPublicKey":       device.PushPublicKey,
 			"pushAuthKey":         device.PushAuthKey,
 			"pushEndpointExpired": false,
-			"availableCommands":   map[string]string{},
+			"availableCommands":   commandsOf(device),
 			"location":            map[string]any{},
 			"createdAt":           device.CreatedAt.UnixMilli(),
 			"lastAccessTime":      device.LastAccessAt.UnixMilli(),
@@ -1272,20 +1319,6 @@ func (h *Handler) handleDevices(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
-}
-
-func (h *Handler) handleDeviceCommands(w http.ResponseWriter, r *http.Request) {
-
-	// Return empty commands list - we don't store commands server-side
-	// Commands are delivered via push notifications in real-time
-	response := map[string]any{
-		"index":    0,
-		"last":     true,
-		"messages": []any{},
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(response)
 }
 
 func (h *Handler) handleDevicesNotify(w http.ResponseWriter, r *http.Request) {
@@ -1319,15 +1352,8 @@ func (h *Handler) handleDevicesNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get current device ID from the access token (to exclude self)
-	var currentDeviceID string
-	if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
-		accessToken := strings.TrimPrefix(authHeader, "Bearer ")
-		var token database.OAuthToken
-		if err := h.db.Where("access_token = ?", accessToken).First(&token).Error; err == nil && token.DeviceID != nil {
-			currentDeviceID = *token.DeviceID
-		}
-	}
+	// Exclude the sending device
+	currentDeviceID := h.currentDeviceID(r)
 
 	// Get target devices
 	var devices []database.Device
@@ -1522,13 +1548,24 @@ func (h *Handler) handleSessionDestroy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result := h.db.Where("token_id = ?", tokenID).Delete(&database.Session{})
-	if result.Error != nil {
-		slog.Error("Failed to destroy session", "error", result.Error)
+	var sessions []database.Session
+	err = h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Returning{}).Where("token_id = ?", tokenID).Delete(&sessions).Error; err != nil {
+			return err
+		}
+		for _, session := range sessions {
+			if err := database.DeleteUnlinkedDevice(tx, session.DeviceID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Error("Failed to destroy session", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	if result.RowsAffected == 0 {
+	if len(sessions) == 0 {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -1561,7 +1598,19 @@ func (h *Handler) handleOAuthDestroy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.db.Where("refresh_token = ?", token).Delete(&database.OAuthToken{}).Error; err != nil {
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var tokens []database.OAuthToken
+		if err := tx.Clauses(clause.Returning{}).Where("refresh_token = ?", token).Delete(&tokens).Error; err != nil {
+			return err
+		}
+		for _, t := range tokens {
+			if err := database.DeleteUnlinkedDevice(tx, t.DeviceID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		slog.Error("Failed to destroy token", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return

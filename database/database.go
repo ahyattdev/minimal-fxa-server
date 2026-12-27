@@ -1,6 +1,7 @@
 package database
 
 import (
+	"encoding/json"
 	"log"
 	"log/slog"
 	"os"
@@ -8,6 +9,7 @@ import (
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -20,8 +22,20 @@ type Device struct {
 	PushCallback  *string
 	PushPublicKey *string
 	PushAuthKey   *string
-	CreatedAt     time.Time
-	LastAccessAt  time.Time
+	// Commands the device accepts, with the public keys to encrypt them
+	AvailableCommands map[string]string `gorm:"serializer:json"`
+	CreatedAt         time.Time
+	LastAccessAt      time.Time
+}
+
+// DeviceCommand is a command queued for a device. The ID is the queue index.
+type DeviceCommand struct {
+	ID        uint64          `gorm:"primaryKey"`
+	DeviceID  string          `gorm:"index;not null"`
+	Command   string          `gorm:"not null"`
+	Payload   json.RawMessage `gorm:"serializer:json"`
+	Sender    string
+	ExpiresAt time.Time
 }
 
 // AuthCode represents an OAuth authorization code
@@ -104,7 +118,7 @@ func Connect(databaseURI string) (*gorm.DB, error) {
 	slog.Info("Connected to database")
 
 	// Auto-migrate schemas
-	err = db.AutoMigrate(&Device{}, &AuthCode{}, &OAuthToken{}, &Session{}, &User{}, &LocalUser{}, &OIDCState{})
+	err = db.AutoMigrate(&Device{}, &AuthCode{}, &OAuthToken{}, &Session{}, &User{}, &LocalUser{}, &OIDCState{}, &DeviceCommand{})
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +129,21 @@ func Connect(databaseURI string) (*gorm.DB, error) {
 	go startCleanupRoutine(db)
 
 	return db, nil
+}
+
+// DeleteUnlinkedDevice removes a device once no session or token refers to it
+func DeleteUnlinkedDevice(db *gorm.DB, deviceID *string) error {
+	if deviceID == nil {
+		return nil
+	}
+	result := db.Where("id = ?", *deviceID).
+		Where("NOT EXISTS (SELECT 1 FROM sessions WHERE device_id = ?)", *deviceID).
+		Where("NOT EXISTS (SELECT 1 FROM o_auth_tokens WHERE device_id = ?)", *deviceID).
+		Delete(&Device{})
+	if result.Error != nil || result.RowsAffected == 0 {
+		return result.Error
+	}
+	return db.Where("device_id = ?", *deviceID).Delete(&DeviceCommand{}).Error
 }
 
 // startCleanupRoutine periodically removes expired auth codes and tokens
@@ -146,12 +175,20 @@ func cleanup(db *gorm.DB) {
 		slog.Info("Cleaned up expired OAuth tokens", "count", result.RowsAffected)
 	}
 
-	// Delete stale sessions (not accessed in 30 days)
+	// Delete stale sessions (not accessed in 30 days) and their devices
 	staleThreshold := now.Add(-30 * 24 * time.Hour)
-	result = db.Where("last_access_at < ?", staleThreshold).Delete(&Session{})
+	var sessions []Session
+	result = db.Clauses(clause.Returning{}).Where("last_access_at < ?", staleThreshold).Delete(&sessions)
 	if result.RowsAffected > 0 {
 		slog.Info("Cleaned up stale sessions", "count", result.RowsAffected)
 	}
+	for _, session := range sessions {
+		if err := DeleteUnlinkedDevice(db, session.DeviceID); err != nil {
+			slog.Error("Failed to delete device of stale session", "error", err)
+		}
+	}
+
+	db.Where("expires_at < ?", now).Delete(&DeviceCommand{})
 
 	// Delete expired OIDC states
 	result = db.Where("expires_at < ?", now).Delete(&OIDCState{})
