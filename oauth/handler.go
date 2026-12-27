@@ -519,28 +519,23 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code := r.FormValue("code")
-
-	var authCode database.AuthCode
 	var oauthToken *database.OAuthToken
 	var keysChangedAt int64
 	refreshToken := generateRandomString(64)
 	scope := "https://identity.mozilla.com/apps/oldsync profile"
 	expiresAt := time.Now().Add(time.Hour)
 
-	// Use transaction to atomically consume auth code and create token
-	err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Find and lock the auth code
-		result := tx.Where("code = ? AND expires_at > ?", code, time.Now()).First(&authCode)
-		if result.Error != nil {
-			return result.Error
-		}
+	authCode, err := h.redeemAuthCode(r.PostFormValue("code"), r.PostFormValue("client_id"), r.PostFormValue("code_verifier"))
+	if err != nil {
+		slog.Warn("Token exchange failed", "error", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+		return
+	}
 
-		// Delete the auth code immediately to prevent reuse
-		if err := tx.Delete(&authCode).Error; err != nil {
-			return err
-		}
-
+	// Use transaction to atomically create the user and token
+	err = h.db.Transaction(func(tx *gorm.DB) error {
 		// Get or create user to get stable keysChangedAt
 		var err error
 		keysChangedAt, err = h.getOrCreateUser(tx, authCode.UserID, authCode.Email)
@@ -572,7 +567,7 @@ func (h *Handler) handleToken(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		slog.Warn("Token exchange failed", "code", code, "error", err)
+		slog.Warn("Token exchange failed", "error", err)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
@@ -1091,25 +1086,23 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var authCode database.AuthCode
 	var oauthToken *database.OAuthToken
 	var keysChangedAt int64
 	refreshToken := generateRandomString(64)
 	scope := "https://identity.mozilla.com/apps/oldsync profile"
 	expiresAt := time.Now().Add(time.Hour)
 
-	// Use transaction to atomically consume auth code and create token
-	err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Find and lock the auth code
-		if err := tx.Where("code = ? AND expires_at > ?", req.Code, time.Now()).First(&authCode).Error; err != nil {
-			return err
-		}
+	authCode, err := h.redeemAuthCode(req.Code, req.ClientID, req.CodeVerifier)
+	if err != nil {
+		slog.Warn("Token exchange failed", "error", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+		return
+	}
 
-		// Delete the auth code immediately to prevent reuse
-		if err := tx.Delete(&authCode).Error; err != nil {
-			return err
-		}
-
+	// Use transaction to atomically create the user and token
+	err = h.db.Transaction(func(tx *gorm.DB) error {
 		// Get or create user to get stable keysChangedAt
 		var err error
 		keysChangedAt, err = h.getOrCreateUser(tx, authCode.UserID, authCode.Email)
@@ -1137,7 +1130,7 @@ func (h *Handler) handleAuthToken(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if err != nil {
-		slog.Warn("Token exchange failed", "code", req.Code, "error", err)
+		slog.Warn("Token exchange failed", "error", err)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
